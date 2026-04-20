@@ -13,7 +13,6 @@ Runs the full set of experiments from the instruction:
   - E7: SIGKILL, 6 servers (2x replication), 1 per 60s
 
 Usage:
-    conda activate petals
     python run_experiments.py [--experiments all|baseline|E1|E2|...]
 """
 
@@ -24,20 +23,24 @@ import sys
 import time
 
 import numpy as np
+from runtime_env import configure_runtime_env
+
+configure_runtime_env()
+
 from transformers import AutoTokenizer
 from petals import AutoDistributedModelForCausalLM
 
-from swarm_manager import SwarmManager
 from run_churn_experiment import run_churn_experiment
+from swarm_manager import SwarmManager
 
 
 MODEL_NAME = "huggyllama/llama-7b"
 RESULTS_DIR = "results"
-EXPERIMENT_DURATION = 300  # 5 minutes per experiment
+EXPERIMENT_DURATION = 300
 MAX_NEW_TOKENS = 30
+LOCAL_BIND_HOST = "127.0.0.1"
 
 
-# Experiment definitions
 EXPERIMENTS = {
     "baseline": {
         "label": "Baseline (4 servers, no faults)",
@@ -83,7 +86,7 @@ EXPERIMENTS = {
         "label": "E5: slow (500ms delay), 4 servers",
         "num_servers": 4,
         "fault_type": "slow",
-        "churn_interval": 60,  # Applied once at t=60s
+        "churn_interval": 60,
         "output_file": "slow_4srv.json",
         "replicated": False,
     },
@@ -106,62 +109,54 @@ EXPERIMENTS = {
 }
 
 
-def launch_swarm(manager, num_servers, replicated=False, startup_wait=60):
+def launch_swarm(manager, num_servers, replicated=False, startup_timeout=180):
     """
     Launch a Petals swarm.
 
-    For 4-server configs: each server handles 8 blocks (0:8, 8:16, 16:24, 24:32)
-    For 6-server non-replicated: distribute blocks across 6 (approx 5-6 blocks each)
-    For 6-server replicated (E7): 4 primary + 2 replicas of first two ranges
+    For 4-server configs: each server handles 8 blocks (0:8, 8:16, 16:24, 24:32).
+    For 6-server non-replicated: distribute blocks across 6 (approx 5-6 blocks each).
+    For 6-server replicated (E7): 4 primary + 2 replicas of first two ranges.
     """
-    # Server 1: Bootstrap (always blocks 0:8)
     port1 = manager.base_port
     print(f"  Starting bootstrap server on port {port1} (blocks 0:8)...")
     manager.start_server(port1, 0, 8, is_bootstrap=True)
-    manager.wait_for_bootstrap(port1, timeout=300)
-    time.sleep(startup_wait)
+    manager.wait_for_bootstrap(port1, timeout=startup_timeout)
+    manager.wait_for_server_start(port1, timeout=startup_timeout)
 
     if num_servers == 4 and not replicated:
-        # Standard 4-server layout
         for i in range(1, 4):
             port = manager.base_port + i
             block_start = i * 8
             block_end = block_start + 8
             print(f"  Starting server on port {port} (blocks {block_start}:{block_end})...")
             manager.start_server(port, block_start, block_end)
-            time.sleep(startup_wait)
+            manager.wait_for_server_start(port, timeout=startup_timeout)
 
     elif num_servers == 6 and not replicated:
-        # 6 servers, ~5-6 blocks each
         block_ranges = [(0, 8), (8, 13), (13, 18), (18, 24), (24, 28), (28, 32)]
-        # Bootstrap already covers 0:8, start from index 1
         for i in range(1, 6):
             port = manager.base_port + i
             bs, be = block_ranges[i]
             print(f"  Starting server on port {port} (blocks {bs}:{be})...")
             manager.start_server(port, bs, be)
-            time.sleep(startup_wait)
+            manager.wait_for_server_start(port, timeout=startup_timeout)
 
     elif num_servers == 6 and replicated:
-        # 4 primary servers (standard) + 2 replicas
-        # Primary: 0:8, 8:16, 16:24, 24:32
-        # Replicas: duplicate 0:8 and 8:16
         for i in range(1, 4):
             port = manager.base_port + i
             block_start = i * 8
             block_end = block_start + 8
             print(f"  Starting primary server on port {port} (blocks {block_start}:{block_end})...")
             manager.start_server(port, block_start, block_end)
-            time.sleep(startup_wait)
+            manager.wait_for_server_start(port, timeout=startup_timeout)
 
-        # Replicas
         for i in range(2):
             port = manager.base_port + 4 + i
             block_start = i * 8
             block_end = block_start + 8
             print(f"  Starting REPLICA server on port {port} (blocks {block_start}:{block_end})...")
             manager.start_server(port, block_start, block_end)
-            time.sleep(startup_wait)
+            manager.wait_for_server_start(port, timeout=startup_timeout)
 
     manager.status()
 
@@ -172,19 +167,17 @@ def run_single_experiment(exp_name, exp_config):
     print(f"  EXPERIMENT: {exp_config['label']}")
     print(f"{'='*60}\n")
 
-    manager = SwarmManager(MODEL_NAME)
+    manager = SwarmManager(MODEL_NAME, bind_host=LOCAL_BIND_HOST, announce_host=LOCAL_BIND_HOST)
 
     try:
-        # Launch the swarm
         print("Launching swarm...")
         launch_swarm(
             manager,
             exp_config["num_servers"],
             replicated=exp_config["replicated"],
-            startup_wait=60,
+            startup_timeout=180,
         )
 
-        # Connect client
         print("Connecting inference client...")
         tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
         model = AutoDistributedModelForCausalLM.from_pretrained(
@@ -192,11 +185,10 @@ def run_single_experiment(exp_name, exp_config):
             initial_peers=[manager.initial_peer],
         )
 
-        # Run experiment
         if exp_config["fault_type"] is None:
-            # Baseline: just run inference with no faults
             print("Running baseline inference...")
-            from run_baseline import run_baseline, PROMPTS
+            from run_baseline import run_baseline
+
             results_list = run_baseline(model, tokenizer, num_runs=50, max_new_tokens=MAX_NEW_TOKENS)
             data = {
                 "results": [
@@ -212,7 +204,6 @@ def run_single_experiment(exp_name, exp_config):
                 "fault_events": [],
             }
         else:
-            # Churn experiment
             data = run_churn_experiment(
                 model=model,
                 tokenizer=tokenizer,
@@ -223,7 +214,6 @@ def run_single_experiment(exp_name, exp_config):
                 max_new_tokens=MAX_NEW_TOKENS,
             )
 
-        # Save results
         os.makedirs(RESULTS_DIR, exist_ok=True)
         output_path = os.path.join(RESULTS_DIR, exp_config["output_file"])
         output_data = {
@@ -232,31 +222,32 @@ def run_single_experiment(exp_name, exp_config):
             "results": data["results"],
             "fault_events": data["fault_events"],
         }
-        with open(output_path, "w") as f:
-            json.dump(output_data, f, indent=2)
+        with open(output_path, "w") as handle:
+            json.dump(output_data, handle, indent=2)
         print(f"\n  Results saved to {output_path}")
 
-        # Print quick summary
         successful = [r for r in data["results"] if r["success"]]
         if successful:
             latencies = [r["latency_sec"] for r in successful]
             failures = len(data["results"]) - len(successful)
             print(f"  Summary: {len(successful)} successful, {failures} failed")
-            print(f"  Latency p50={np.percentile(latencies, 50):.3f}s "
-                  f"p95={np.percentile(latencies, 95):.3f}s "
-                  f"p99={np.percentile(latencies, 99):.3f}s")
+            print(
+                f"  Latency p50={np.percentile(latencies, 50):.3f}s "
+                f"p95={np.percentile(latencies, 95):.3f}s "
+                f"p99={np.percentile(latencies, 99):.3f}s"
+            )
 
     finally:
         print("\nShutting down swarm for this experiment...")
         manager.shutdown_all()
-        # Wait for ports to free up
         time.sleep(10)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Run the full experiment matrix")
     parser.add_argument(
-        "--experiments", nargs="+",
+        "--experiments",
+        nargs="+",
         default=["all"],
         help="Which experiments to run. Options: all, baseline, E1, E2, E3, E4, E5, E6, E7",
     )
@@ -266,24 +257,24 @@ def main():
         experiments_to_run = list(EXPERIMENTS.keys())
     else:
         experiments_to_run = args.experiments
-        for e in experiments_to_run:
-            if e not in EXPERIMENTS:
-                print(f"ERROR: Unknown experiment '{e}'. Options: {list(EXPERIMENTS.keys())}")
+        for experiment in experiments_to_run:
+            if experiment not in EXPERIMENTS:
+                print(f"ERROR: Unknown experiment '{experiment}'. Options: {list(EXPERIMENTS.keys())}")
                 sys.exit(1)
 
     print(f"Will run {len(experiments_to_run)} experiment(s): {experiments_to_run}")
     print(f"Estimated total time: ~{len(experiments_to_run) * 10} minutes\n")
 
-    for i, exp_name in enumerate(experiments_to_run):
+    for index, exp_name in enumerate(experiments_to_run):
         print(f"\n{'#'*60}")
-        print(f"  [{i+1}/{len(experiments_to_run)}] {exp_name}")
+        print(f"  [{index+1}/{len(experiments_to_run)}] {exp_name}")
         print(f"{'#'*60}")
         run_single_experiment(exp_name, EXPERIMENTS[exp_name])
 
     print(f"\n{'='*60}")
-    print(f"  ALL EXPERIMENTS COMPLETE")
+    print("  ALL EXPERIMENTS COMPLETE")
     print(f"  Results in: {RESULTS_DIR}/")
-    print(f"  Run: python analyze_results.py")
+    print("  Run: python analyze_results.py")
     print(f"{'='*60}")
 
 

@@ -1,3 +1,6 @@
 .vscode
 *.log
 *.txt
+*.trace.log
+__pycache__/
+swarm_config.json
